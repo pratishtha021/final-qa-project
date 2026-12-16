@@ -428,8 +428,25 @@
       white-space: nowrap;
     }
 
+    .modal-alert {
+      display: none;
+      padding: 10px 16px;
+      background: var(--warn-bg);
+      color: var(--warn-text);
+      border-bottom: 1px solid #fde68a;
+      font-size: 0.84rem;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .modal-alert.visible {
+      display: flex;
+    }
+
     .modal-content {
       flex: 1;
+      min-height: 0;
       background: #0f172a;
       display: flex;
       align-items: center;
@@ -585,6 +602,10 @@
           <button id="modalClose" class="btn btn-outline-light btn-sm" type="button">Close</button>
         </div>
       </div>
+      <div id="modalAlert" class="modal-alert" role="status">
+        <span id="modalAlertText"></span>
+        <button id="modalAlertClose" class="btn btn-secondary btn-sm" type="button">Dismiss</button>
+      </div>
       <div id="modalContent" class="modal-content"></div>
     </div>
   </div>
@@ -607,7 +628,8 @@
     const isLocalServer =
       window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
 
-    document.getElementById('runtimeModeBadge').textContent = isGitHubPages
+    const runtimeModeBadge = document.getElementById('runtimeModeBadge');
+    runtimeModeBadge.textContent = isGitHubPages
       ? 'Live GitHub Pages Mode'
       : isLocalServer
       ? 'Local Web Server Mode'
@@ -842,11 +864,120 @@
     const modalTitle = document.getElementById('modalTitle');
     const modalContent = document.getElementById('modalContent');
     const modalNewTab = document.getElementById('modalNewTab');
+    const modalAlert = document.getElementById('modalAlert');
+    const modalAlertText = document.getElementById('modalAlertText');
 
-    function openPreviewModal(title, url, kind) {
+    const rewrittenHtmlCache = new Map();
+    const cleanUrlBlobCache = new Map();
+    let currentModalRawPath = '';
+
+    function showModalAlert(message) {
+      modalAlertText.textContent = message;
+      modalAlert.classList.add('visible');
+    }
+
+    function hideModalAlert() {
+      modalAlert.classList.remove('visible');
+      modalAlertText.textContent = '';
+    }
+
+    document.getElementById('modalAlertClose').addEventListener('click', hideModalAlert);
+
+    function rewriteRelativeAssetUrls(html, targetUrl) {
+      const baseDir = new URL('.', new URL(targetUrl, window.location.href)).href;
+      return html.replace(
+        /(<(?:link|script|img|source|a)\b[^>]*?\s(?:href|src)\s*=\s*["'])(?!#|\/|https?:|data:|blob:|mailto:|javascript:)([^"']+)(["'])/gi,
+        (match, prefix, relPath, suffix) => {
+          try {
+            return `${prefix}${new URL(relPath, baseDir).href}${suffix}`;
+          } catch {
+            return match;
+          }
+        }
+      );
+    }
+
+    function getBrokenStylesheets(iframe) {
+      try {
+        const doc = iframe.contentDocument;
+        if (!doc) return [];
+        const links = Array.from(doc.querySelectorAll('link[rel="stylesheet"]'));
+        return links
+          .filter((link) => !link.sheet)
+          .map((link) => link.getAttribute('href') || '(unknown stylesheet)');
+      } catch {
+        return [];
+      }
+    }
+
+    function iframeLostFolderSlash(iframe) {
+      try {
+        const pathname = iframe.contentWindow?.location?.pathname || '';
+        return Boolean(pathname && !pathname.endsWith('/') && !pathname.endsWith('.html'));
+      } catch {
+        return false;
+      }
+    }
+
+    async function ensureRewrittenReport(relPath) {
+      if (isFileProtocol) return null;
+      if (rewrittenHtmlCache.has(relPath)) {
+        return {
+          html: rewrittenHtmlCache.get(relPath),
+          blobUrl: cleanUrlBlobCache.get(relPath),
+        };
+      }
+
+      const targetUrl = `./${relPath}`;
+      const res = await fetch(targetUrl, { cache: 'no-store' });
+      if (!res.ok) return null;
+
+      const rawHtml = await res.text();
+      const rewrittenHtml = rewriteRelativeAssetUrls(rawHtml, targetUrl);
+      const blobUrl = URL.createObjectURL(new Blob([rewrittenHtml], { type: 'text/html' }));
+
+      rewrittenHtmlCache.set(relPath, rewrittenHtml);
+      cleanUrlBlobCache.set(relPath, blobUrl);
+
+      document.querySelectorAll('a[data-report-path]').forEach((anchor) => {
+        if (anchor.dataset.reportPath === relPath) {
+          anchor.href = blobUrl;
+        }
+      });
+
+      if (currentModalRawPath === relPath) {
+        modalNewTab.href = blobUrl;
+      }
+
+      return { html: rewrittenHtml, blobUrl };
+    }
+
+    async function initCleanUrlWorkaround() {
+      if (isFileProtocol) return;
+
+      const probePath = 'jmeter/execution-results/html-report/index.html';
+      try {
+        const probe = await fetch(`./${probePath}`, { method: 'HEAD', cache: 'no-store' });
+        if (!probe.ok || !probe.url) return;
+
+        const finalPathname = new URL(probe.url).pathname;
+        const strippedIndex = !finalPathname.endsWith('/') && !finalPathname.endsWith('.html');
+        if (!strippedIndex) return;
+
+        runtimeModeBadge.textContent = `${runtimeModeBadge.textContent} (Clean-URL Auto-Fix)`;
+        await ensureRewrittenReport(probePath);
+      } catch {
+        // Ignore network errors during background probe
+      }
+    }
+
+    function openPreviewModal(title, relPath, kind) {
+      const url = `./${relPath}`;
+      currentModalRawPath = relPath;
       modalTitle.textContent = title;
-      modalNewTab.href = url;
+      modalNewTab.href = cleanUrlBlobCache.get(relPath) || url;
       modalContent.innerHTML = '';
+      hideModalAlert();
 
       if (kind === 'image') {
         const img = document.createElement('img');
@@ -855,8 +986,51 @@
         modalContent.appendChild(img);
       } else {
         const iframe = document.createElement('iframe');
-        iframe.src = url;
         iframe.title = title;
+
+        let attemptedSrcdocFallback = false;
+        iframe.addEventListener('load', async () => {
+          if (kind !== 'html') return;
+
+          const brokenCss = getBrokenStylesheets(iframe);
+          const missingCss = brokenCss.length > 0;
+          const strippedIndex = iframeLostFolderSlash(iframe);
+
+          if ((missingCss || strippedIndex) && !attemptedSrcdocFallback) {
+            attemptedSrcdocFallback = true;
+
+            if (!isFileProtocol) {
+              try {
+                const cached = await ensureRewrittenReport(relPath);
+                if (cached) {
+                  iframe.removeAttribute('src');
+                  iframe.srcdoc = cached.html;
+                  return;
+                }
+              } catch {
+                // Fall through to alert below if fetch fails
+              }
+            }
+
+            showModalAlert(
+              `Some report stylesheets could not load (${brokenCss.slice(0, 2).join(', ') || 'relative CSS'}). If using GitHub Pages, ensure .nojekyll is pushed to the public repo root; if testing locally, run "python3 -m http.server 8080" or "npx http-server . -p 8080".`
+            );
+            return;
+          }
+
+          if (attemptedSrcdocFallback && missingCss) {
+            showModalAlert(
+              `Stylesheet 404 detected (${brokenCss.slice(0, 2).join(', ')}). Ensure .nojekyll is pushed at the repository root (if using GitHub Pages) and the report asset folders (sbadmin2-1.0.7/ and content/) are present.`
+            );
+          }
+        });
+
+        if (kind === 'html' && rewrittenHtmlCache.has(relPath)) {
+          attemptedSrcdocFallback = true;
+          iframe.srcdoc = rewrittenHtmlCache.get(relPath);
+        } else {
+          iframe.src = url;
+        }
         modalContent.appendChild(iframe);
       }
 
@@ -866,6 +1040,8 @@
     function closePreviewModal() {
       modal.classList.remove('open');
       modalContent.innerHTML = '';
+      currentModalRawPath = '';
+      hideModalAlert();
     }
 
     document.getElementById('modalClose').addEventListener('click', closePreviewModal);
@@ -885,7 +1061,8 @@
         btn.className = cls;
         btn.textContent = link.label;
         btn.addEventListener('click', () => {
-          openPreviewModal(`${item.phase} — ${item.name}`, `./${link.path}`, 'iframe');
+          const modalKind = link.type === 'modal-html' ? 'html' : 'pdf';
+          openPreviewModal(`${item.phase} — ${item.name}`, link.path, modalKind);
         });
         return btn;
       }
@@ -908,7 +1085,8 @@
       a.textContent = link.label;
 
       if (link.type === 'direct') {
-        a.href = `./${link.path}`;
+        a.dataset.reportPath = link.path;
+        a.href = cleanUrlBlobCache.get(link.path) || `./${link.path}`;
       } else if (link.type === 'office') {
         a.href = officeViewerUrl(link.path);
         a.title = 'Opens public GitHub file in Microsoft Office Web Viewer';
@@ -978,7 +1156,7 @@
 
         thumb.addEventListener('click', () => {
           if (thumb.querySelector('img')) {
-            openPreviewModal(`${shot.id} — ${shot.title}`, `./${shot.file}`, 'image');
+            openPreviewModal(`${shot.id} — ${shot.title}`, shot.file, 'image');
           }
         });
 
@@ -1020,6 +1198,7 @@
 
     renderDeliverables('all');
     renderGallery('all');
+    initCleanUrlWorkaround();
   </script>
 </body>
 </html>
